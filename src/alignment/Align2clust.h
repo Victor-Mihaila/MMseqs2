@@ -296,8 +296,8 @@ struct NucleotideAligners {
           strandCount(strandCount), isReverseQueryMapped(false), memberBlockAlignerInitialized(false), reverseBlockAlignerInitialized(false),
           scoring(scoring) {}
 
-    void startRep() {
-        isReverseQueryMapped = false;
+    void startRep(bool isSameRep = false) {
+        isReverseQueryMapped = isReverseQueryMapped && isSameRep;
         memberBlockAlignerInitialized = false;
         reverseBlockAlignerInitialized = false;
     }
