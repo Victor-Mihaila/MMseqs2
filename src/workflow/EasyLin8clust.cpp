@@ -10,8 +10,8 @@
 
 extern void setEasyLinclustDefaults(Parameters *p);
 extern void setEasyLinclustMustPassAlong(Parameters *p);
-extern void setLin8clustWorkflowDefaults(Parameters *p);
-extern void setLin8clustAutomagicParameters(Parameters& par);
+extern void setLinclustWorkflowDefaults(Parameters *p);
+extern void setLin8clustAutomagicParameters(Parameters& par, bool isNucleotide);
 
 int easylin8clust(int argc, const char **argv, const Command &command) {
     Parameters &par = Parameters::getInstance();
@@ -31,7 +31,7 @@ int easylin8clust(int argc, const char **argv, const Command &command) {
     par.PARAM_NODE_RUNNER.removeCategory(MMseqsParameter::COMMAND_EXPERT);
 
     setEasyLinclustDefaults(&par);
-    setLin8clustWorkflowDefaults(&par);
+    setLinclustWorkflowDefaults(&par);
     par.parseParameters(argc, argv, command, false, Parameters::PARSE_VARIADIC, 0);
     if (par.PARAM_CREATEDB_MODE.wasSet && par.createdbMode != Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH) {
         Debug(Debug::WARNING) << "easy-lin8clust clusters linfinity databases (--createdb-mode " << Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH << ") only\n";
@@ -48,7 +48,7 @@ int easylin8clust(int argc, const char **argv, const Command &command) {
     par.filenames.pop_back();
 
     par.createdbMode = Parameters::SEQUENCE_SPLIT_MODE_LINFINITY_LENGTH;
-    setLin8clustAutomagicParameters(par);
+    setLin8clustAutomagicParameters(par, false);
     par.printParameters(command.cmd, argc, argv, *command.params);
 
     CommandCaller cmd;
