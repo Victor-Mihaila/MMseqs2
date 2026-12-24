@@ -673,6 +673,21 @@ void BlockAligner::ungappedAlignTargets(Sequence** targets, const int* diagonals
     }
 }
 
+BlockAligner::UngappedAln_res BlockAligner::ungappedLaneResult(Sequence* target, int diagonal, int laneLength, int maxScore, int start, int end, bool isExactDiagonal) {
+    computeQueryCompBias();
+    if (maxScore >= SHRT_MAX) {
+        return ungappedAlign(target, diagonal, isExactDiagonal);
+    }
+    DistanceCalculator::LocalAlignment alignment;
+    if (maxScore > 0) {
+        alignment = DistanceCalculator::LocalAlignment(static_cast<uint16_t>(start), static_cast<uint16_t>(end), maxScore);
+        alignment.diagonalLen = laneLength;
+        alignment.distToDiagonal = std::abs(diagonal);
+        alignment.diagonal = diagonal;
+    }
+    return getUngappedAlnRes(target, alignment);
+}
+
 // chunk to rescan with the scalar loop
 struct UngappedDiagonalChunk {
     int begin;

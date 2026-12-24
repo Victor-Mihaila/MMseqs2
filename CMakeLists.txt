@@ -23,6 +23,7 @@ set(USE_SYSTEM_ZSTD 0 CACHE BOOL "Use zstd provided by system instead of bundled
 set(IGNORE_RUST_VERSION 0 CACHE BOOL "Ignore Rust version check")
 set(ENABLE_HIP 0 CACHE BOOL "Enable HIP")
 set(ENABLE_CUDA 0 CACHE BOOL "Enable CUDA")
+set(ENABLE_LINALIGN_GPU 0 CACHE BOOL "Enable the CUDA align2clust kernels without libmarv")
 set(ENABLE_METAL 0 CACHE BOOL "Enable Metal (macOS, Apple GPUs) for the ungapped prefilter")
 set(AVX512_DISPATCH "AUTO" CACHE STRING "Runtime-dispatched AVX512 kernels: AUTO, ON, OFF")
 set_property(CACHE AVX512_DISPATCH PROPERTY STRINGS "AUTO" "ON" "OFF")
@@ -385,6 +386,10 @@ if (ENABLE_CUDA OR ENABLE_METAL)
     include_directories(lib/libmarv/src)
     add_subdirectory(lib/libmarv/src EXCLUDE_FROM_ALL)
     set_target_properties(marv PROPERTIES POSITION_INDEPENDENT_CODE ON)
+endif ()
+
+if (ENABLE_LINALIGN_GPU OR (ENABLE_CUDA AND NOT ENABLE_HIP))
+    add_subdirectory(lib/linalign_gpu)
 endif ()
 
 add_subdirectory(lib/alp)

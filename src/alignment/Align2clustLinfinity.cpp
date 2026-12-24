@@ -177,6 +177,12 @@ static const double LOG_COST_FACTOR = 16;
 static const double MIN_PUBLISH_SECONDS = 0.1;
 static const double MIN_READ_SECONDS = 0.05;
 static const uint64_t ACCEPTED_REP_BIT = 1ULL << 63;
+// seed extensions per GPU call
+static const size_t GPU_EXTEND_BATCH = 8192;
+// chunks of the records of a fetch per GPU for the ungapped precompute
+static const size_t UNGAPPED_CHUNKS_PER_GPU = 8;
+// a fetch takes at most this part of the memory of a GPU
+static const size_t GPU_FETCH_MEMORY_DIVISOR = 4;
 
 static size_t getRepOrderKey(uint64_t word) {
     return word & ~ACCEPTED_REP_BIT;
@@ -1500,7 +1506,11 @@ struct TargetAligners {
     Sequence query;
     Sequence target;
     BlockAligner blockAligner;
-    SwipeTargets swipeTargets;
+    // the GPU extends the submitted targets while the thread collects the next ones
+    SwipeTargets firstTargets;
+    SwipeTargets secondTargets;
+    SwipeTargets *swipeTargets;
+    SwipeTargets *submittedTargets;
     NucleotideAligners *nucleotideAligners;
     UngappedLanes ungappedLanes;
     DBKeyType mappedRepKey;
@@ -1512,7 +1522,10 @@ struct TargetAligners {
           blockAligner(scoring.seqType, scoring.subMat, &scoring.fastMatrix, &scoring.biasTable,
                        &scoring.evaluer, par.compBiasCorrection,
                        -scoring.alignerGapOpen, -scoring.gapExtend, scoring.memoryLimit, scoring.threads),
-          swipeTargets(scoring),
+          firstTargets(scoring),
+          secondTargets(scoring),
+          swipeTargets(&firstTargets),
+          submittedTargets(&secondTargets),
           nucleotideAligners(scoring.isNucleotide ? new NucleotideAligners(par, scoring, maxSeqLen, 2) : NULL),
           ungappedLanes(par, scoring, blockAligner, query, maxSeqLen), mappedRepKey(DB_KEY_INVALID) {}
 
@@ -2864,6 +2877,18 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                                  || (alignNodeCount > 1 && maxFetchSize > prefilterReader.maxRecordSize && memoryLimit - std::min(memoryLimit, getReservedMemory(maxFetchSize)) < servedSequenceSize))) {
         maxFetchSize /= 2;
     }
+#ifdef HAVE_LINALIGN_GPU
+    // the GPU ungapped stage holds the fetched sequences on every GPU
+    if (par.gpu != 0 && par.diagonalMode == Parameters::DIAGONAL_MODE_UNGAPPED) {
+        size_t gpuFetchSize = SIZE_MAX;
+        for (int device = 0; device < GpuLinAlign::deviceCount(); device++) {
+            gpuFetchSize = std::min(gpuFetchSize, GpuLinAlign::deviceMemory(device) / GPU_FETCH_MEMORY_DIVISOR);
+        }
+        while (maxFetchSize / 2 >= minFetchSize && maxFetchSize > gpuFetchSize) {
+            maxFetchSize /= 2;
+        }
+    }
+#endif
 
     // block read is rounded to pages at both ends
     size_t nodeCacheSize = servedSequenceSize + 2 * pageSize * nodeBlockCount;
@@ -3405,6 +3430,37 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
         blockAligner.setQuery(&query);
     };
     bool isSwipeEnabled = par.align2clustAlignerMode != Parameters::ALIGNER_MODE_FARRAR;
+    bool isGpuUngapped = false;
+    bool isGpuExtend = false;
+    std::vector<GpuLinAlign::Context *> threadGpuContexts(par.threads, NULL);
+    std::vector<GpuLinAlign::Context *> ungappedGpuContexts;
+#ifdef HAVE_LINALIGN_GPU
+    GpuLinAlign::Scoring gpuScoring;
+    int gpuDevices = 0;
+#endif
+    if (par.gpu != 0) {
+#ifdef HAVE_LINALIGN_GPU
+        gpuDevices = GpuLinAlign::deviceCount();
+        if (gpuDevices == 0) {
+            Debug(Debug::ERROR) << "--gpu found no GPU\n";
+            EXIT(EXIT_FAILURE);
+        }
+        isGpuUngapped = scoring.isNucleotide == false
+                        && par.diagonalMode == Parameters::DIAGONAL_MODE_UNGAPPED;
+        isGpuExtend = scoring.isNucleotide == false && isSwipeEnabled && par.addBacktrace == false;
+        SwipeExtender scoreExtender(scoring.subMat, scoring.alignerGapOpen, scoring.gapExtend, scoring.floorDistance, scoring.memoryLimit, scoring.threads);
+        gpuScoring = createGpuScoring(scoring, scoreExtender);
+        if (isGpuUngapped) {
+            for (int device = 0; device < gpuDevices; device++) {
+                ungappedGpuContexts.push_back(GpuLinAlign::create(device, gpuScoring));
+            }
+        }
+        Debug(Debug::INFO) << "GPU stages: ungapped " << isGpuUngapped << ", extensions " << isGpuExtend << " on " << gpuDevices << " GPUs\n";
+#else
+        Debug(Debug::ERROR) << "--gpu needs a build with ENABLE_LINALIGN_GPU or ENABLE_CUDA\n";
+        EXIT(EXIT_FAILURE);
+#endif
+    }
 
     std::deque<FetchedSequences *> queuedFetches;
     std::deque<FetchedSequences *> ownKeyFetches;
@@ -4589,6 +4645,171 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
         batchDone.assign(batchCount, 0);
         batchPairs.assign(batchCount, std::vector<ClusterPair>());
         size_t firstUnloggedBatch = 0;
+        std::vector<GpuLinAlign::UngappedResult> gpuUngappedResults;
+        std::vector<uint32_t> gpuUngappedSlots;
+#ifdef HAVE_LINALIGN_GPU
+        if (isGpuUngapped) {
+            gpuUngappedSlots.assign(currentSequences.recordEntries.size(), 0);
+            const char *letterBase = currentSequences.entries;
+            const size_t letterBytes = currentSequences.entryOffsets.back();
+            const size_t devices = ungappedGpuContexts.size();
+            // the GPUs align a chunk of records while the threads collect the pairs of the next
+            const size_t recordCount = currentSequences.end - currentSequences.begin;
+            const size_t chunkCount = std::max<size_t>(1, std::min<size_t>(recordCount, devices * UNGAPPED_CHUNKS_PER_GPU));
+            struct UngappedChunk {
+                std::vector<GpuLinAlign::UngappedPair> pairs;
+                std::vector<int16_t> biases;
+                std::vector<size_t> slots;
+                std::vector<GpuLinAlign::UngappedResult> results;
+            };
+            std::vector<UngappedChunk> chunks(chunkCount);
+            std::mutex chunkMutex;
+            std::condition_variable chunkCondition;
+            size_t collectedChunks = 0;
+            std::vector<std::thread> deviceThreads;
+            for (size_t device = 0; device < devices; device++) {
+                deviceThreads.emplace_back([&, device]() {
+                    GpuLinAlign::setLetters(ungappedGpuContexts[device], letterBase, letterBytes);
+                    for (size_t c = device; c < chunkCount; c += devices) {
+                        {
+                            std::unique_lock<std::mutex> lock(chunkMutex);
+                            chunkCondition.wait(lock, [&]() { return collectedChunks > c; });
+                        }
+                        UngappedChunk &chunk = chunks[c];
+                        chunk.results.resize(chunk.pairs.size());
+                        GpuLinAlign::ungapped(ungappedGpuContexts[device], chunk.biases.data(), chunk.biases.size(), chunk.pairs.data(), chunk.pairs.size(),
+                                              chunk.results.data());
+                    }
+                });
+            }
+            struct PrepAligners {
+                Sequence query;
+                BlockAligner aligner;
+                ShortWordFilter wordFilter;
+                std::string repBuffer;
+                std::vector<GpuLinAlign::UngappedPair> pairs;
+                std::vector<int16_t> biases;
+                std::vector<size_t> slots;
+                PrepAligners(const Parameters &par, AlignmentScoring &scoring, size_t maxSeqLen)
+                    : query(maxSeqLen, scoring.seqType, scoring.subMat, 0, false, par.compBiasCorrection),
+                      aligner(scoring.seqType, scoring.subMat, &scoring.fastMatrix, &scoring.biasTable, &scoring.evaluer, par.compBiasCorrection,
+                              -scoring.alignerGapOpen, -scoring.gapExtend, scoring.memoryLimit, scoring.threads),
+                      wordFilter(par, false) {}
+            };
+            std::vector<PrepAligners *> threadPrep(par.threads, NULL);
+            for (size_t c = 0; c < chunkCount; c++) {
+                const size_t chunkBegin = currentSequences.begin + recordCount * c / chunkCount;
+                const size_t chunkEnd = currentSequences.begin + recordCount * (c + 1) / chunkCount;
+#pragma omp parallel
+                {
+                    unsigned int prepThread = 0;
+#ifdef OPENMP
+                    prepThread = static_cast<unsigned int>(omp_get_thread_num());
+#endif
+                    if (threadPrep[prepThread] == NULL) {
+                        threadPrep[prepThread] = new PrepAligners(par, scoring, maxSeqLen);
+                    }
+                    PrepAligners &prep = *threadPrep[prepThread];
+#pragma omp for schedule(dynamic, 64)
+                    for (size_t i = chunkBegin; i < chunkEnd; i++) {
+                        const RepTargetsRecord &record = records[i];
+                        if (isAssigned(record.firstPair.repKey)) {
+                            continue;
+                        }
+                        size_t entryOffset = currentSequences.recordEntryOffsets[i - currentSequences.begin];
+                        const size_t *recordEntries = currentSequences.recordEntries.data() + entryOffset;
+                        size_t repLength = 0;
+                        const char *repData = getRecordSequence(currentSequences, recordEntries[0], &repLength);
+                        if (repData == NULL) {
+                            continue;
+                        }
+                        size_t repKey = record.firstPair.repKey % paddedDbSize;
+                        prep.repBuffer.assign(repData, repLength);
+                        prep.query.mapSequence(repKey, repKey, prep.repBuffer.c_str(), repLength);
+                        prep.aligner.setQuery(&prep.query);
+                        size_t biasOffset = SIZE_MAX;
+                        const DBKeyType *targets = prefilterBuffers[currentSequences.prefilterBuffer].targets + record.targetOffset;
+                        for (unsigned int j = 0; j < record.targetCount; j++) {
+                            DBKeyType targetKey = targets[j] >> targetShift;
+                            if (isAssigned(targetKey)) {
+                                continue;
+                            }
+                            size_t targetLength = 0;
+                            const char *targetData = getRecordSequence(currentSequences, recordEntries[1 + j], &targetLength);
+                            if (targetData == NULL) {
+                                continue;
+                            }
+                            if (Util::canBeCovered(par.covThr, par.covMode, static_cast<float>(repLength), static_cast<float>(targetLength)) == false
+                                || repLength + targetLength > UngappedLanes::MAX_PAIR_LENGTH || prep.wordFilter.canPass(prep.query, targetData, targetLength) == false) {
+                                continue;
+                            }
+                            int minDiag, maxDiag;
+                            if (getCoverableDiagonals(par, static_cast<int>(repLength), static_cast<int>(targetLength), minDiag, maxDiag) == false) {
+                                continue;
+                            }
+                            if (biasOffset == SIZE_MAX) {
+                                biasOffset = prep.biases.size();
+                                const int16_t *bias = prep.aligner.getQueryCompBias();
+                                prep.biases.insert(prep.biases.end(), bias, bias + repLength);
+                            }
+                            GpuLinAlign::UngappedPair pair;
+                            pair.queryOffset = repData - letterBase;
+                            pair.targetOffset = targetData - letterBase;
+                            pair.biasOffset = biasOffset;
+                            pair.queryLength = static_cast<int32_t>(repLength);
+                            pair.targetLength = static_cast<int32_t>(targetLength);
+                            pair.minDiag = minDiag;
+                            pair.maxDiag = maxDiag;
+                            prep.pairs.push_back(pair);
+                            prep.slots.push_back(entryOffset + 1 + j);
+                        }
+                    }
+                }
+                UngappedChunk &chunk = chunks[c];
+                for (int t = 0; t < par.threads; t++) {
+                    if (threadPrep[t] == NULL) {
+                        continue;
+                    }
+                    PrepAligners &prep = *threadPrep[t];
+                    size_t biasBase = chunk.biases.size();
+                    for (size_t k = 0; k < prep.pairs.size(); k++) {
+                        prep.pairs[k].biasOffset += biasBase;
+                    }
+                    chunk.pairs.insert(chunk.pairs.end(), prep.pairs.begin(), prep.pairs.end());
+                    chunk.biases.insert(chunk.biases.end(), prep.biases.begin(), prep.biases.end());
+                    chunk.slots.insert(chunk.slots.end(), prep.slots.begin(), prep.slots.end());
+                    prep.pairs.clear();
+                    prep.biases.clear();
+                    prep.slots.clear();
+                }
+                {
+                    std::lock_guard<std::mutex> lock(chunkMutex);
+                    collectedChunks = c + 1;
+                }
+                chunkCondition.notify_all();
+            }
+            for (int t = 0; t < par.threads; t++) {
+                delete threadPrep[t];
+            }
+            for (size_t device = 0; device < deviceThreads.size(); device++) {
+                deviceThreads[device].join();
+            }
+            size_t pairCount = 0;
+            for (size_t c = 0; c < chunkCount; c++) {
+                pairCount += chunks[c].pairs.size();
+            }
+            gpuUngappedResults.resize(pairCount);
+            size_t resultBase = 0;
+            for (size_t c = 0; c < chunkCount; c++) {
+                UngappedChunk &chunk = chunks[c];
+                std::copy(chunk.results.begin(), chunk.results.end(), gpuUngappedResults.begin() + resultBase);
+                for (size_t k = 0; k < chunk.slots.size(); k++) {
+                    gpuUngappedSlots[chunk.slots[k]] = static_cast<uint32_t>(resultBase + k + 1);
+                }
+                resultBase += chunk.pairs.size();
+            }
+        }
+#endif
 #pragma omp parallel
         {
             unsigned int thread_idx = 0;
@@ -4597,12 +4818,10 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
 #endif
             std::vector<ClusterPair> pairs;
             std::vector<size_t> waitingBatches;
-            const auto alignWaitingBatches = [&]() {
-                TargetAligners *aligners = threadTargetAligners[thread_idx];
-                if (aligners != NULL) {
-                    alignTargetsSwipe(par, aligners->swipeTargets, isAssigned, pairs);
-                    aligners->swipeTargets.clearTargets();
-                }
+            std::vector<ClusterPair> submittedPairs;
+            std::vector<size_t> submittedBatches;
+            bool hasSubmitted = false;
+            const auto finishBatches = [&](std::vector<ClusterPair> &pairs, std::vector<size_t> &waitingBatches) {
                 // lanes finish the pairs out of rep order
                 SORT_SERIAL(pairs.begin(), pairs.end(), ClusterPair::compareByRep);
                 // a nucleotide target can pass on both strands
@@ -4672,6 +4891,37 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                     hasFinishedBatch = logEnd < batchCount && batchDone[logEnd];
                 }
             };
+            const auto completeSubmitted = [&]() {
+                TargetAligners *aligners = threadTargetAligners[thread_idx];
+                if (hasSubmitted == false) {
+                    return;
+                }
+                hasSubmitted = false;
+                completeTargetsSwipe(par, *aligners->submittedTargets, submittedPairs);
+                aligners->submittedTargets->clearTargets();
+                finishBatches(submittedPairs, submittedBatches);
+            };
+            const auto alignWaitingBatches = [&]() {
+                TargetAligners *aligners = threadTargetAligners[thread_idx];
+                if (aligners != NULL && aligners->swipeTargets->gpu != NULL) {
+                    completeSubmitted();
+                    submitTargetsSwipe(par, *aligners->swipeTargets, isAssigned);
+                    std::swap(aligners->swipeTargets, aligners->submittedTargets);
+                    // a rep can go on in the next batch
+                    aligners->swipeTargets->startRep(aligners->submittedTargets->repKey);
+                    submittedPairs.swap(pairs);
+                    submittedBatches.swap(waitingBatches);
+                    pairs.clear();
+                    waitingBatches.clear();
+                    hasSubmitted = true;
+                    return;
+                }
+                if (aligners != NULL) {
+                    alignTargetsSwipe(par, *aligners->swipeTargets, isAssigned, pairs);
+                    aligners->swipeTargets->clearTargets();
+                }
+                finishBatches(pairs, waitingBatches);
+            };
 #pragma omp for schedule(monotonic : dynamic, 1) nowait
             for (size_t batch = 0; batch < batchCount; batch++) {
                 {
@@ -4737,6 +4987,15 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                         if (aligners == NULL) {
                             aligners = new TargetAligners(par, scoring, maxSeqLen);
                             threadTargetAligners[thread_idx] = aligners;
+#ifdef HAVE_LINALIGN_GPU
+                            if (isGpuExtend) {
+                                if (threadGpuContexts[thread_idx] == NULL) {
+                                    threadGpuContexts[thread_idx] = GpuLinAlign::create(static_cast<int>(thread_idx % gpuDevices), gpuScoring);
+                                }
+                                aligners->firstTargets.gpu = threadGpuContexts[thread_idx];
+                                aligners->secondTargets.gpu = threadGpuContexts[thread_idx];
+                            }
+#endif
                         }
                         if (isRepMapped == false) {
                             // a long rep spans several batches, map a copy once per thread
@@ -4749,14 +5008,28 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                                 aligners->query.mapSequence(repKey, repKey, aligners->querySeqBuffer.c_str(), repLength);
                                 aligners->blockAligner.setQuery(&aligners->query);
                                 aligners->mappedRepKey = repKey;
-                                aligners->swipeTargets.startRep(record.firstPair.repKey);
+                                aligners->swipeTargets->startRep(record.firstPair.repKey);
                             }
                             aligners->ungappedLanes.clear(0);
                             isRepMapped = true;
                         }
                         // ungapped check of the next amino acid targets
                         UngappedLanes &ungappedLanes = aligners->ungappedLanes;
-                        if (scoring.isNucleotide == false && j >= ungappedLanes.end) {
+                        const BlockAligner::UngappedAln_res *ungappedResult = NULL;
+                        Sequence *laneTarget = NULL;
+                        BlockAligner::UngappedAln_res gpuUngappedResult;
+                        if (isGpuUngapped) {
+                            uint32_t slot = gpuUngappedSlots[currentSequences.recordEntryOffsets[i - currentSequences.begin] + 1 + j];
+                            if (slot != 0) {
+                                const GpuLinAlign::UngappedResult &lane = gpuUngappedResults[slot - 1];
+                                aligners->target.mapSequence(targetKey, targetKey, targetData, targetLength);
+                                gpuUngappedResult = aligners->blockAligner.ungappedLaneResult(&aligners->target, lane.diagonal, lane.laneLength, lane.maxScore,
+                                                                                              lane.start, lane.end, diagonalBits > 0);
+                                ungappedResult = &gpuUngappedResult;
+                                laneTarget = &aligners->target;
+                                diagonal = lane.diagonal;
+                            }
+                        } else if (scoring.isNucleotide == false && j >= ungappedLanes.end) {
                             for (ungappedLanes.clear(j); ungappedLanes.end < endTarget && ungappedLanes.isFull() == false; ungappedLanes.end++) {
                                 DBKeyType laneTargetKey = targets[ungappedLanes.end] >> targetShift;
                                 if (isAssigned(laneTargetKey)) {
@@ -4771,8 +5044,9 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                             }
                             ungappedLanes.align();
                         }
-                        const BlockAligner::UngappedAln_res *ungappedResult = NULL;
-                        Sequence *laneTarget = ungappedLanes.find(j, diagonal, ungappedResult);
+                        if (isGpuUngapped == false) {
+                            laneTarget = ungappedLanes.find(j, diagonal, ungappedResult);
+                        }
                         if (laneTarget == NULL) {
                             if (ungappedLanes.canPass(targetData, targetLength) == false) {
                                 continue;
@@ -4781,7 +5055,7 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                         }
                         bool isAccepted = alignTargetStrands(par, aligners->blockAligner, blockAlignerInitialized, aligners->nucleotideAligners, aligners->query,
                                                              (laneTarget != NULL) ? *laneTarget : aligners->target, scoring, diagonal, (strandMask & FORWARD_STRAND) != 0,
-                                                             (strandMask & REVERSE_STRAND) != 0, NULL, 0, NULL, isSwipeEnabled ? &aligners->swipeTargets : NULL, NULL,
+                                                             (strandMask & REVERSE_STRAND) != 0, NULL, 0, NULL, isSwipeEnabled ? aligners->swipeTargets : NULL, NULL,
                                                              diagonalBits > 0, ungappedResult);
                         if (isAccepted) {
                             const ClusterPair pair = { record.firstPair.repKey, targetKey };
@@ -4791,17 +5065,21 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                 }
                 waitingBatches.push_back(batch);
                 // fill the lanes, fewer near the end of a fetch
-                size_t waitingTargets = (aligners != NULL) ? aligners->swipeTargets.targetKeys.size() : 0;
+                size_t waitingTargets = (aligners != NULL) ? aligners->swipeTargets->targetKeys.size() : 0;
                 bool isNearEnd = waitingBatches.size() >= (batchCount - batch) / (2 * alignThreadCount);
-                if (waitingTargets == 0 || waitingTargets >= static_cast<size_t>(isNearEnd ? 4 : SwipeExtender::LANES) * SwipeExtender::LANES) {
+                size_t flushTargets = isGpuExtend ? GPU_EXTEND_BATCH : static_cast<size_t>(SwipeExtender::LANES) * SwipeExtender::LANES;
+                size_t nearEndTargets = isGpuExtend ? GPU_EXTEND_BATCH / 8 : static_cast<size_t>(4 * SwipeExtender::LANES);
+                if (waitingTargets == 0 || waitingTargets >= (isNearEnd ? nearEndTargets : flushTargets)) {
                     alignWaitingBatches();
                 }
             }
             if (waitingBatches.empty() == false) {
                 alignWaitingBatches();
             }
+            completeSubmitted();
             if (memberDbr != NULL && threadTargetAligners[thread_idx] != NULL) {
-                threadTargetAligners[thread_idx]->swipeTargets.release();
+                threadTargetAligners[thread_idx]->firstTargets.release();
+                threadTargetAligners[thread_idx]->secondTargets.release();
             }
         }
 
@@ -4840,7 +5118,9 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
             repPairOffsets.push_back(pairCount);
             size_t repCount = repPairOffsets.size() - 1;
             // rep batches that fill the lanes, 4 per thread
-            size_t batchMemberLimit = std::min((size_t) 4096, std::max(pendingMemberOffsets[pairCount] / (par.threads * 4), (size_t) 256));
+            // GPU member checks: few large batches, so each member round makes one large GPU call
+            size_t batchMemberLimit = isGpuExtend ? std::min((size_t) 65536, std::max(pendingMemberOffsets[pairCount] / (par.threads * 2), (size_t) 256))
+                                                  : std::min((size_t) 4096, std::max(pendingMemberOffsets[pairCount] / (par.threads * 4), (size_t) 256));
             batchRepOffsets.assign(1, 0);
             for (size_t rep = 0, batchMembers = 0; rep < repCount; rep++) {
                 batchMembers += pendingMemberOffsets[repPairOffsets[rep + 1]] - pendingMemberOffsets[repPairOffsets[rep]];
@@ -4862,6 +5142,15 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
                 for (size_t batch = 0; batch < memberBatchCount; batch++) {
                     if (threadMemberAligners[thread_idx] == NULL) {
                         threadMemberAligners[thread_idx] = new MemberAligners(par, scoring, maxMemberSeqLen, isSwipeEnabled);
+#ifdef HAVE_LINALIGN_GPU
+                        if (isGpuExtend) {
+                            if (threadGpuContexts[thread_idx] == NULL) {
+                                threadGpuContexts[thread_idx] = GpuLinAlign::create(static_cast<int>(thread_idx % gpuDevices), gpuScoring);
+                            }
+                            threadMemberAligners[thread_idx]->memberChecks.gpu = threadGpuContexts[thread_idx];
+                            threadMemberAligners[thread_idx]->memberTargets.gpu = threadGpuContexts[thread_idx];
+                        }
+#endif
                     }
                     MemberAligners &aligners = *threadMemberAligners[thread_idx];
                     aligners.memberChecks.checkCount = 0;
@@ -5183,6 +5472,14 @@ static void alignRepTargets(Parameters &par, DBReader<DBKeyType> &seqDbr, Target
         delete threadTargetAligners[thread];
         delete threadMemberAligners[thread];
     }
+#ifdef HAVE_LINALIGN_GPU
+    for (int thread = 0; thread < par.threads; thread++) {
+        GpuLinAlign::destroy(threadGpuContexts[thread]);
+    }
+    for (size_t device = 0; device < ungappedGpuContexts.size(); device++) {
+        GpuLinAlign::destroy(ungappedGpuContexts[device]);
+    }
+#endif
     if (memberExchange != NULL && isAligningNode && nodes > 1) {
         memberExchange->finish();
     }

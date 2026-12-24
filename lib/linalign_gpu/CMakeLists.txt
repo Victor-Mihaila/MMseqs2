@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.24)
+project(linalign_gpu LANGUAGES CXX CUDA)
+find_package(CUDAToolkit REQUIRED)
+add_library(linalign_gpu STATIC ${CMAKE_CURRENT_LIST_DIR}/../../src/alignment/GpuLinAlign.cu)
+target_include_directories(linalign_gpu PRIVATE ${CMAKE_CURRENT_LIST_DIR}/../../src/alignment)
+set_target_properties(linalign_gpu PROPERTIES POSITION_INDEPENDENT_CODE ON CUDA_STANDARD 17)
+target_compile_options(linalign_gpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3>)
+target_link_libraries(linalign_gpu PUBLIC CUDA::cudart_static)

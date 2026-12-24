@@ -1,6 +1,7 @@
 #ifndef ALIGN2CLUST_H
 #define ALIGN2CLUST_H
 
+#include "GpuLinAlign.h"
 #include "Parameters.h"
 #include "Matcher.h"
 #include "DBReader.h"
@@ -179,11 +180,20 @@ struct SwipeTargets {
     bool isReverse;
     int xDrop;
     int bandSide;
+    GpuLinAlign::Context *gpu;
+    // targets submitted to the GPU and not yet completed
+    size_t gpuCount;
+    std::vector<char> gpuQueryLetters;
+    std::vector<GpuLinAlign::ExtendPair> gpuPairs;
+    std::vector<GpuLinAlign::ExtendResult> gpuForward;
+    std::vector<GpuLinAlign::ExtendResult> gpuBackward;
+    std::vector<size_t> gpuBackwardIds;
+    std::vector<size_t> gpuCpuIds;
 
     SwipeTargets(AlignmentScoring &scoring)
         : extender(scoring.subMat, scoring.alignerGapOpen, scoring.gapExtend, scoring.floorDistance, scoring.memoryLimit, scoring.threads),
           evaluer(scoring.evaluer), repKey(0), isQueryInitialized(false), queryId(0), isReverseQueryInitialized(false), reverseQueryId(0),
-          isReverse(false), xDrop(scoring.xDrop), bandSide(scoring.bandSide) {}
+          isReverse(false), xDrop(scoring.xDrop), bandSide(scoring.bandSide), gpu(NULL), gpuCount(0) {}
 
     void addTarget(Sequence &query, const int16_t *queryBias, Sequence &target, DBKeyType targetKey, int seedQuery, int seedTarget) {
         if (isQueryInitialized == false) {
@@ -383,11 +393,47 @@ struct MemberChecks {
     const AlignmentScoring &scoring;
     const KeyBits *memberKeyBits;
     bool blockAlignerInitialized;
+    // member Smith-Waterman on the GPU: the codes and biases of the batch's reps, kept over its rounds, the codes of
+    // the members of a round, and one entry per member
+    GpuLinAlign::Context *gpu;
+    std::vector<unsigned char> gpuRepCodes;
+    std::vector<int8_t> gpuRepBiases;
+    std::vector<size_t> gpuRepOffsets;
+    std::vector<int> gpuRepLengths;
+    std::vector<unsigned char> gpuCodes;
+    std::vector<unsigned char> gpuUpload;
+    std::vector<int8_t> gpuBiasScratch;
+    std::vector<GpuLinAlign::MemberPair> gpuPairs;
+    std::vector<GpuLinAlign::MemberBounds> gpuBounds;
+    std::vector<size_t> gpuReps;
+    std::vector<size_t> gpuChecks;
+    std::vector<size_t> gpuMembers;
+    // SIZE_MAX: too long for the GPU
+    std::vector<size_t> gpuPairIds;
+    // entries the bounds do not decide, in rep order
+    std::vector<size_t> gpuUndecided;
 
     MemberChecks(const AlignmentScoring &scoring, SwipeBatch *swipeMembers, bool isMemberCheckDeferred, SwipeTargets *swipeTargets = NULL, NucleotideAligners *nucleotideAligners = NULL,
                  const KeyBits *memberKeyBits = NULL)
         : checkCount(0), swipeMembers(swipeMembers), isMemberCheckDeferred(isMemberCheckDeferred), swipeTargets(swipeTargets), nucleotideAligners(nucleotideAligners),
-          scoring(scoring), memberKeyBits(memberKeyBits), blockAlignerInitialized(false) {}
+          scoring(scoring), memberKeyBits(memberKeyBits), blockAlignerInitialized(false), gpu(NULL) {}
+
+    void resetGpuReps(size_t repCount) {
+        gpuRepCodes.clear();
+        gpuRepBiases.clear();
+        gpuRepOffsets.assign(repCount, SIZE_MAX);
+        gpuRepLengths.assign(repCount, 0);
+    }
+
+    void clearGpuMembers() {
+        gpuCodes.clear();
+        gpuPairs.clear();
+        gpuReps.clear();
+        gpuChecks.clear();
+        gpuMembers.clear();
+        gpuPairIds.clear();
+        gpuUndecided.clear();
+    }
 
     MemberCheck &addCheck(size_t targetId, short startDiagonal) {
         if (checkCount == checks.size()) {
@@ -413,8 +459,28 @@ struct MemberChecks {
         std::vector<ClusterPair>().swap(extendedPairs);
         std::vector<Matcher::result_t>().swap(extendedResults);
         std::vector<size_t>().swap(openMembers);
+        std::vector<unsigned char>().swap(gpuRepCodes);
+        std::vector<int8_t>().swap(gpuRepBiases);
+        std::vector<size_t>().swap(gpuRepOffsets);
+        std::vector<int>().swap(gpuRepLengths);
+        std::vector<unsigned char>().swap(gpuCodes);
+        std::vector<unsigned char>().swap(gpuUpload);
+        std::vector<int8_t>().swap(gpuBiasScratch);
+        std::vector<GpuLinAlign::MemberPair>().swap(gpuPairs);
+        std::vector<GpuLinAlign::MemberBounds>().swap(gpuBounds);
+        std::vector<size_t>().swap(gpuReps);
+        std::vector<size_t>().swap(gpuChecks);
+        std::vector<size_t>().swap(gpuMembers);
+        std::vector<size_t>().swap(gpuPairIds);
+        std::vector<size_t>().swap(gpuUndecided);
     }
 };
+
+// member SW on the GPU: the rep's codes and composition bias once per batch, then the members of a round; the members
+// that the score and the ranges over all optimal alignments decide pass or fail the check, the others go to the CPU
+void addGpuMemberRep(const Parameters &par, MemberChecks &memberChecks, const Sequence &query, size_t rep);
+void addGpuMember(MemberChecks &memberChecks, const Sequence &element, size_t rep, size_t check, size_t member);
+void alignGpuMembers(const Parameters &par, MemberChecks &memberChecks);
 
 void appendAlignmentResult(std::string &alnResultBuffer, const Matcher::result_t &result, bool addBacktrace);
 void alignMembersSwipe(const Parameters &par, Matcher &matcher, bool &matcherInitialized, MemberChecks &memberChecks, Sequence &query, Sequence &element,
@@ -440,13 +506,18 @@ bool alignTargetStrands(const Parameters &par, BlockAligner &blockAligner, bool 
                         Matcher::result_t *result, SwipeTargets *swipeTargets, std::vector<SwipeSeed> *swipeSeeds, bool isExactDiagonal = false,
                         const BlockAligner::UngappedAln_res *ungappedResult = NULL);
 bool checkSwipeExtensions(const Parameters &par, SwipeTargets &swipeTargets, size_t i, Matcher::result_t &result);
+// minDiag and maxDiag of the best diagonal scan
+bool getCoverableDiagonals(const Parameters &par, int queryLength, int targetLength, int &minDiag, int &maxDiag);
+GpuLinAlign::Scoring createGpuScoring(const AlignmentScoring &scoring, const SwipeExtender &extender);
+// accepts the GPU extensions, moves the targets the CPU has to extend to the front and returns their count
+size_t extendTargetsGpu(const Parameters &par, SwipeTargets &swipeTargets, size_t count, std::vector<ClusterPair> &pairs);
+void submitTargetsGpu(const Parameters &par, SwipeTargets &swipeTargets, size_t count);
+size_t completeTargetsGpu(const Parameters &par, SwipeTargets &swipeTargets, size_t count, std::vector<ClusterPair> &pairs);
 int align2clustLinfinity(Parameters &par);
 
+// keeps the targets whose rep and target are not assigned, returns their count
 template <typename Assigned>
-void alignTargetsSwipe(const Parameters &par, SwipeTargets &swipeTargets, const Assigned &isAssigned, std::vector<ClusterPair> &pairs,
-                       std::vector<Matcher::result_t> *results = NULL) {
-    int32_t xDrop = swipeTargets.xDrop;
-    int bandSide = swipeTargets.bandSide;
+size_t compactSwipeTargets(SwipeTargets &swipeTargets, const Assigned &isAssigned) {
     size_t count = 0;
     for (size_t i = 0; i < swipeTargets.targetKeys.size(); i++) {
         if (isAssigned(swipeTargets.repKeys[swipeTargets.queryIds[i]]) || isAssigned(swipeTargets.targetKeys[i])) {
@@ -461,7 +532,7 @@ void alignTargetsSwipe(const Parameters &par, SwipeTargets &swipeTargets, const 
         count++;
     }
     if (count == 0) {
-        return;
+        return 0;
     }
     swipeTargets.targets.resize(count);
     swipeTargets.targetSequences.resize(count);
@@ -472,47 +543,37 @@ void alignTargetsSwipe(const Parameters &par, SwipeTargets &swipeTargets, const 
         swipeTargets.targets[i] = swipeTargets.sequences.data() + swipeTargets.offsets[i];
         swipeTargets.targetSequences[i] = swipeTargets.seqData.data() + swipeTargets.offsets[i];
     }
-    swipeTargets.extender.extendBanded(count, swipeTargets.queryIds.data(), swipeTargets.targets.data(), swipeTargets.lengths.data(), swipeTargets.seedQueries.data(), swipeTargets.seedTargets.data(), false, xDrop,
-                               bandSide, swipeTargets.aligns.data(), swipeTargets.backtraceData, swipeTargets.backtraces.data());
-    // keep the targets whose forward extension covers enough
-    size_t passed = 0;
-    for (size_t i = 0; i < count; i++) {
-        const s_align &forward = swipeTargets.aligns[i];
-        if (forward.score1 == 0 || Util::hasCoverage(par.covThr, par.covMode, SmithWaterman::computeCov(0, forward.qEndPos1, swipeTargets.repLengths[swipeTargets.queryIds[i]]),
-                                                     SmithWaterman::computeCov(0, forward.dbEndPos1, swipeTargets.lengths[i])) == false) {
-            continue;
-        }
-        swipeTargets.queryIds[passed] = swipeTargets.queryIds[i];
-        swipeTargets.targets[passed] = swipeTargets.targets[i];
-        swipeTargets.lengths[passed] = swipeTargets.lengths[i];
-        swipeTargets.seedQueries[passed] = swipeTargets.seedQueries[i];
-        swipeTargets.seedTargets[passed] = swipeTargets.seedTargets[i];
-        swipeTargets.targetKeys[passed] = swipeTargets.targetKeys[i];
-        swipeTargets.targetSequences[passed] = swipeTargets.targetSequences[i];
-        swipeTargets.aligns[passed] = swipeTargets.aligns[i];
-        swipeTargets.backtraces[passed] = swipeTargets.backtraces[i];
-        passed++;
+    return count;
+}
+
+void extendSwipeTargets(const Parameters &par, SwipeTargets &swipeTargets, size_t count, std::vector<ClusterPair> &pairs, std::vector<Matcher::result_t> *results);
+
+template <typename Assigned>
+void alignTargetsSwipe(const Parameters &par, SwipeTargets &swipeTargets, const Assigned &isAssigned, std::vector<ClusterPair> &pairs,
+                       std::vector<Matcher::result_t> *results = NULL) {
+    size_t count = compactSwipeTargets(swipeTargets, isAssigned);
+    if (count == 0) {
+        return;
     }
-    count = passed;
-    swipeTargets.backAligns.resize(count);
-    swipeTargets.backBacktraces.resize(count);
-    swipeTargets.extender.extendBanded(count, swipeTargets.queryIds.data(), swipeTargets.targets.data(), swipeTargets.lengths.data(), swipeTargets.seedQueries.data(), swipeTargets.seedTargets.data(), true, xDrop,
-                               bandSide, swipeTargets.backAligns.data(), swipeTargets.backtraceData, swipeTargets.backBacktraces.data());
-    Matcher::result_t result;
-    for (size_t i = 0; i < count; i++) {
-        if (swipeTargets.backAligns[i].score1 > 0 && checkSwipeExtensions(par, swipeTargets, i, result)) {
-            ClusterPair pair = { swipeTargets.repKeys[swipeTargets.queryIds[i]], swipeTargets.targetKeys[i] };
-            pairs.push_back(pair);
-            if (results != NULL) {
-                // as alignReverseTarget
-                if (swipeTargets.repIsReverse[swipeTargets.queryIds[i]]) {
-                    std::swap(result.dbStartPos, result.dbEndPos);
-                }
-                results->push_back(result);
-            }
+    if (swipeTargets.gpu != NULL && results == NULL && par.addBacktrace == false) {
+        count = extendTargetsGpu(par, swipeTargets, count, pairs);
+        if (count == 0) {
+            return;
         }
+    }
+    extendSwipeTargets(par, swipeTargets, count, pairs, results);
+}
+
+// alignTargetsSwipe on the GPU in two steps, the thread works on between them
+template <typename Assigned>
+void submitTargetsSwipe(const Parameters &par, SwipeTargets &swipeTargets, const Assigned &isAssigned) {
+    swipeTargets.gpuCount = compactSwipeTargets(swipeTargets, isAssigned);
+    if (swipeTargets.gpuCount > 0) {
+        submitTargetsGpu(par, swipeTargets, swipeTargets.gpuCount);
     }
 }
+
+void completeTargetsSwipe(const Parameters &par, SwipeTargets &swipeTargets, std::vector<ClusterPair> &pairs);
 
 template <typename MapRep>
 void alignMemberChecksSwipe(const Parameters &par, BlockAligner &blockAligner, Matcher &matcher, Sequence &query, Sequence &element, DBReader<DBKeyType> *cluSeqDbr,
@@ -521,6 +582,9 @@ void alignMemberChecksSwipe(const Parameters &par, BlockAligner &blockAligner, M
     SwipeTargets &swipeTargets = *memberChecks.swipeTargets;
     SwipeBatch &swipeMembers = *memberChecks.swipeMembers;
     bool matcherInitialized = false;
+    if (memberChecks.gpu != NULL) {
+        memberChecks.resetGpuReps(repKeys.size());
+    }
     for (size_t batchSize = 1; ; batchSize *= 2) {
         bool hasOpenCheck = false;
         memberChecks.extendedMemberChecks.clear();
@@ -561,13 +625,41 @@ void alignMemberChecksSwipe(const Parameters &par, BlockAligner &blockAligner, M
             }
             memberChecks.gappedMembers[gapped] = SIZE_MAX;
         }
+        bool isGpuMembers = memberChecks.gpu != NULL && memberChecks.nucleotideAligners == NULL && withRecords == false;
+        if (isGpuMembers) {
+            memberChecks.clearGpuMembers();
+            size_t gapped = 0;
+            for (size_t rep = 0; rep < repKeys.size(); rep++) {
+                for (; gapped < memberChecks.extendedMemberChecks.size() && memberChecks.extendedMemberChecks[gapped] < repMemberCheckOffsets[rep + 1]; gapped++) {
+                    size_t i = memberChecks.gappedMembers[gapped];
+                    size_t g = memberChecks.extendedMemberChecks[gapped];
+                    const MemberCheck &check = memberChecks.checks[g];
+                    if (i == SIZE_MAX || check.isPassing == false) {
+                        continue;
+                    }
+                    if (memberChecks.gpuRepOffsets[rep] == SIZE_MAX) {
+                        mapRep(query, blockAligner, repKeys[rep]);
+                        addGpuMemberRep(par, memberChecks, query, rep);
+                    }
+                    element.mapSequence(check.memberIds[i], check.memberKeys[i], check.memberData.empty() ? cluSeqDbr->getData(check.memberIds[i], threadIdx) : check.memberData[i], check.lengths[i]);
+                    addGpuMember(memberChecks, element, rep, g, i);
+                }
+            }
+        }
+        if (isGpuMembers && memberChecks.gpuReps.empty() == false) {
+            alignGpuMembers(par, memberChecks);
+        }
         size_t gapped = 0;
+        size_t undecided = 0;
         for (size_t rep = 0; rep < repKeys.size(); rep++) {
             swipeMembers.clear();
             memberChecks.gappedMemberChecks.clear();
-            for (; gapped < memberChecks.extendedMemberChecks.size() && memberChecks.extendedMemberChecks[gapped] < repMemberCheckOffsets[rep + 1]; gapped++) {
-                size_t i = memberChecks.gappedMembers[gapped];
-                size_t g = memberChecks.extendedMemberChecks[gapped];
+            // on the GPU only the undecided members are left, else all members that passed their seed extension
+            for (; isGpuMembers ? (undecided < memberChecks.gpuUndecided.size() && memberChecks.gpuReps[memberChecks.gpuUndecided[undecided]] == rep)
+                                : (gapped < memberChecks.extendedMemberChecks.size() && memberChecks.extendedMemberChecks[gapped] < repMemberCheckOffsets[rep + 1]);
+                 isGpuMembers ? undecided++ : gapped++) {
+                size_t i = isGpuMembers ? memberChecks.gpuMembers[memberChecks.gpuUndecided[undecided]] : memberChecks.gappedMembers[gapped];
+                size_t g = isGpuMembers ? memberChecks.gpuChecks[memberChecks.gpuUndecided[undecided]] : memberChecks.extendedMemberChecks[gapped];
                 const MemberCheck &check = memberChecks.checks[g];
                 if (i == SIZE_MAX || check.isPassing == false) {
                     continue;

@@ -54,6 +54,8 @@ public:
     // up to UNGAPPED_LANES targets, query + target length <= 65536
     void ungappedAlignTargets(Sequence** targets, const int* diagonals, size_t count, UngappedAln_res* results, bool isExactDiagonal);
     static const int UNGAPPED_LANES = VECSIZE_INT * 4;
+    // the result ungappedAlignTargets gives for a lane computed elsewhere
+    UngappedAln_res ungappedLaneResult(Sequence* target, int diagonal, int laneLength, int maxScore, int start, int end, bool isExactDiagonal);
     // heuristic best ungapped diagonal (queryPos - dbPos)
     int computeBestDiagonal(Sequence* target, int minDiag, int maxDiag);
     BlockAligner::UngappedAln_res hammingDistance(

@@ -504,6 +504,7 @@ Parameters::Parameters():
     align2clust.push_back(&PARAM_INCLUDE_ALIGN_FILES);
     align2clust.push_back(&PARAM_DIAGONAL_MODE);
     align2clust.push_back(&PARAM_ALIGN2CLUST_ALIGNER_MODE);
+    align2clust.push_back(&PARAM_GPU);
 
     // prefilter
     prefilter.push_back(&PARAM_SUB_MAT);

@@ -369,6 +369,11 @@ if (ENABLE_CUDA)
     endif ()
 endif ()
 
+if (ENABLE_LINALIGN_GPU OR (ENABLE_CUDA AND NOT ENABLE_HIP))
+    target_compile_definitions(mmseqs-framework PUBLIC -DHAVE_LINALIGN_GPU=1)
+    target_link_libraries(mmseqs-framework linalign_gpu)
+endif ()
+
 if (NOT FRAMEWORK_ONLY)
     include(MMseqsSetupDerivedTarget)
     add_subdirectory(version)

@@ -16,6 +16,7 @@
 #include "MMseqsNode.h"
 #include "FileUtil.h"
 #include "NucleotideMatrix.h"
+#include "SubstitutionMatrix.h"
 #include "MemoryMapped.h"
 #include <atomic>
 #include <climits>
@@ -499,6 +500,209 @@ bool checkSwipeExtensions(const Parameters &par, SwipeTargets &swipeTargets, siz
     return Alignment::checkCriteria(result, false, par.evalThr, par.seqIdThr, par.alnLenThr, par.covMode, par.covThr);
 }
 
+bool getCoverableDiagonals(const Parameters &par, int queryLength, int targetLength, int &minDiag, int &maxDiag) {
+    return canBeCoveredOnDiagonals(par, queryLength, targetLength, minDiag, maxDiag);
+}
+
+GpuLinAlign::Scoring createGpuScoring(const AlignmentScoring &scoring, const SwipeExtender &extender) {
+    GpuLinAlign::Scoring gpuScoring;
+    gpuScoring.alphabetSize = scoring.subMat->alphabetSize;
+    std::copy(scoring.subMat->aa2num, scoring.subMat->aa2num + 256, gpuScoring.aa2num);
+    for (int a = 0; a < 32; a++) {
+        for (int b = 0; b < 32; b++) {
+            bool inside = a < scoring.subMat->alphabetSize && b < scoring.subMat->alphabetSize;
+            gpuScoring.subMatrix[a * 32 + b] = inside ? scoring.subMat->subMatrix[a][b] : 0;
+        }
+    }
+    std::copy(extender.getScoreRows(), extender.getScoreRows() + 32 * 32, gpuScoring.extendRows);
+    gpuScoring.gapOpen = scoring.alignerGapOpen;
+    gpuScoring.gapExtend = scoring.gapExtend;
+    gpuScoring.xDrop = scoring.xDrop;
+    gpuScoring.floorDistance = scoring.floorDistance;
+    gpuScoring.bandSide = scoring.bandSide;
+    gpuScoring.memberGapOpen = scoring.gapOpen;
+    gpuScoring.memberGapExtend = scoring.gapExtend;
+    return gpuScoring;
+}
+
+// checkSwipeExtensions with the identities and length of the GPU trace
+void submitTargetsGpu(const Parameters &par, SwipeTargets &swipeTargets, size_t count) {
+#ifndef HAVE_LINALIGN_GPU
+    (void) par;
+    (void) swipeTargets;
+    (void) count;
+#else
+    SwipeExtender &extender = swipeTargets.extender;
+    swipeTargets.gpuQueryLetters.assign(extender.getQueryBytes(), 0);
+    for (size_t q = 0; q < swipeTargets.repOffsets.size(); q++) {
+        std::copy(swipeTargets.repSeqData.data() + swipeTargets.repOffsets[q], swipeTargets.repSeqData.data() + swipeTargets.repOffsets[q] + swipeTargets.repLengths[q],
+                  swipeTargets.gpuQueryLetters.data() + extender.getQueryOffset(q));
+    }
+    std::vector<GpuLinAlign::ExtendPair> &gpuPairs = swipeTargets.gpuPairs;
+    gpuPairs.resize(count);
+    for (size_t i = 0; i < count; i++) {
+        GpuLinAlign::ExtendPair &pair = gpuPairs[i];
+        pair.queryOffset = extender.getQueryOffset(swipeTargets.queryIds[i]);
+        pair.queryLength = extender.getQueryLength(swipeTargets.queryIds[i]);
+        pair.targetOffset = swipeTargets.targets[i] - swipeTargets.sequences.data();
+        pair.targetLength = swipeTargets.lengths[i];
+        pair.seedQuery = swipeTargets.seedQueries[i];
+        pair.seedTarget = swipeTargets.seedTargets[i];
+    }
+    GpuLinAlign::ExtendFilter filter;
+    filter.coverage = par.covThr;
+    filter.checkQuery = (par.covMode == Parameters::COV_MODE_BIDIRECTIONAL || par.covMode == Parameters::COV_MODE_QUERY) ? 1 : 0;
+    filter.checkTarget = (par.covMode == Parameters::COV_MODE_BIDIRECTIONAL || par.covMode == Parameters::COV_MODE_TARGET) ? 1 : 0;
+    GpuLinAlign::submitExtendPairs(swipeTargets.gpu, extender.getQueryCodes(), extender.getQueryBiases(), swipeTargets.gpuQueryLetters.data(),
+                                   extender.getQueryBytes(), swipeTargets.sequences.data(), swipeTargets.seqData.data(), swipeTargets.sequences.size(), gpuPairs.data(),
+                                   count, filter);
+#endif
+}
+
+size_t completeTargetsGpu(const Parameters &par, SwipeTargets &swipeTargets, size_t count, std::vector<ClusterPair> &pairs) {
+#ifndef HAVE_LINALIGN_GPU
+    (void) par;
+    (void) swipeTargets;
+    (void) pairs;
+    return count;
+#else
+    SwipeExtender &extender = swipeTargets.extender;
+    std::vector<GpuLinAlign::ExtendPair> &gpuPairs = swipeTargets.gpuPairs;
+    swipeTargets.gpuForward.resize(count);
+    swipeTargets.gpuBackward.resize(count);
+    GpuLinAlign::waitExtendPairs(swipeTargets.gpu, swipeTargets.gpuForward.data(), swipeTargets.gpuBackward.data());
+    std::vector<size_t> &backwardIds = swipeTargets.gpuBackwardIds;
+    std::vector<size_t> &cpuIds = swipeTargets.gpuCpuIds;
+    backwardIds.clear();
+    cpuIds.clear();
+    for (size_t i = 0; i < count; i++) {
+        const GpuLinAlign::ExtendResult &forward = swipeTargets.gpuForward[i];
+        if (forward.needsCpu) {
+            cpuIds.push_back(i);
+            continue;
+        }
+        if (forward.score == 0 || Util::hasCoverage(par.covThr, par.covMode, SmithWaterman::computeCov(0, forward.queryPos, gpuPairs[i].queryLength),
+                                                    SmithWaterman::computeCov(0, forward.targetPos, gpuPairs[i].targetLength)) == false) {
+            continue;
+        }
+        backwardIds.push_back(i);
+    }
+    for (size_t b = 0; b < backwardIds.size(); b++) {
+        size_t i = backwardIds[b];
+        const GpuLinAlign::ExtendResult &forward = swipeTargets.gpuForward[i];
+        const GpuLinAlign::ExtendResult &backward = swipeTargets.gpuBackward[i];
+        if (backward.needsCpu) {
+            cpuIds.push_back(i);
+            continue;
+        }
+        if (backward.score == 0) {
+            continue;
+        }
+        size_t queryId = swipeTargets.queryIds[i];
+        int seedQuery = swipeTargets.seedQueries[i];
+        int seedTarget = swipeTargets.seedTargets[i];
+        int rawScore = forward.score + backward.score - extender.getCellScore(queryId, seedQuery, swipeTargets.targets[i][seedTarget]);
+        const char *querySequence = swipeTargets.repSeqData.data() + swipeTargets.repOffsets[queryId];
+        const char *targetSequence = swipeTargets.targetSequences[i];
+        bool seedMatch = (querySequence[seedQuery] & static_cast<unsigned char>(~0x20)) == (targetSequence[seedTarget] & static_cast<unsigned char>(~0x20));
+        s_align joined;
+        joined.qStartPos1 = backward.queryPos;
+        joined.dbStartPos1 = backward.targetPos;
+        joined.qEndPos1 = forward.queryPos;
+        joined.dbEndPos1 = forward.targetPos;
+        joined.identicalAACnt = forward.identities + backward.identities - (seedMatch ? 1 : 0);
+        unsigned int alnLength = forward.length + backward.length - 1;
+        int queryLength = swipeTargets.repLengths[queryId];
+        int targetLength = swipeTargets.lengths[i];
+        float seqId = Util::computeSeqId(par.seqIdMode, joined.identicalAACnt, queryLength, targetLength, alnLength);
+        Matcher::result_t result(swipeTargets.targetKeys[i], static_cast<int>(swipeTargets.evaluer.computeBitScore(rawScore) + 0.5),
+                                 SmithWaterman::computeCov(joined.qStartPos1, joined.qEndPos1, queryLength),
+                                 SmithWaterman::computeCov(joined.dbStartPos1, joined.dbEndPos1, targetLength), seqId,
+                                 swipeTargets.evaluer.computeEvalue(rawScore, queryLength), alnLength, joined.qStartPos1, joined.qEndPos1, queryLength,
+                                 joined.dbStartPos1, joined.dbEndPos1, targetLength, std::string());
+        if (Alignment::checkCriteria(result, false, par.evalThr, par.seqIdThr, par.alnLenThr, par.covMode, par.covThr)) {
+            ClusterPair pair = { swipeTargets.repKeys[queryId], swipeTargets.targetKeys[i] };
+            pairs.push_back(pair);
+        }
+    }
+    std::sort(cpuIds.begin(), cpuIds.end());
+    for (size_t c = 0; c < cpuIds.size(); c++) {
+        size_t i = cpuIds[c];
+        swipeTargets.queryIds[c] = swipeTargets.queryIds[i];
+        swipeTargets.offsets[c] = swipeTargets.offsets[i];
+        swipeTargets.lengths[c] = swipeTargets.lengths[i];
+        swipeTargets.seedQueries[c] = swipeTargets.seedQueries[i];
+        swipeTargets.seedTargets[c] = swipeTargets.seedTargets[i];
+        swipeTargets.targetKeys[c] = swipeTargets.targetKeys[i];
+        swipeTargets.targets[c] = swipeTargets.targets[i];
+        swipeTargets.targetSequences[c] = swipeTargets.targetSequences[i];
+    }
+    return cpuIds.size();
+#endif
+}
+
+size_t extendTargetsGpu(const Parameters &par, SwipeTargets &swipeTargets, size_t count, std::vector<ClusterPair> &pairs) {
+    submitTargetsGpu(par, swipeTargets, count);
+    return completeTargetsGpu(par, swipeTargets, count, pairs);
+}
+
+void completeTargetsSwipe(const Parameters &par, SwipeTargets &swipeTargets, std::vector<ClusterPair> &pairs) {
+    size_t count = swipeTargets.gpuCount;
+    swipeTargets.gpuCount = 0;
+    if (count == 0) {
+        return;
+    }
+    count = completeTargetsGpu(par, swipeTargets, count, pairs);
+    if (count > 0) {
+        extendSwipeTargets(par, swipeTargets, count, pairs, NULL);
+    }
+}
+
+void extendSwipeTargets(const Parameters &par, SwipeTargets &swipeTargets, size_t count, std::vector<ClusterPair> &pairs, std::vector<Matcher::result_t> *results) {
+    int32_t xDrop = swipeTargets.xDrop;
+    int bandSide = swipeTargets.bandSide;
+    swipeTargets.extender.extendBanded(count, swipeTargets.queryIds.data(), swipeTargets.targets.data(), swipeTargets.lengths.data(), swipeTargets.seedQueries.data(), swipeTargets.seedTargets.data(), false, xDrop,
+                               bandSide, swipeTargets.aligns.data(), swipeTargets.backtraceData, swipeTargets.backtraces.data());
+    // keep the targets whose forward extension covers enough
+    size_t passed = 0;
+    for (size_t i = 0; i < count; i++) {
+        const s_align &forward = swipeTargets.aligns[i];
+        if (forward.score1 == 0 || Util::hasCoverage(par.covThr, par.covMode, SmithWaterman::computeCov(0, forward.qEndPos1, swipeTargets.repLengths[swipeTargets.queryIds[i]]),
+                                                     SmithWaterman::computeCov(0, forward.dbEndPos1, swipeTargets.lengths[i])) == false) {
+            continue;
+        }
+        swipeTargets.queryIds[passed] = swipeTargets.queryIds[i];
+        swipeTargets.targets[passed] = swipeTargets.targets[i];
+        swipeTargets.lengths[passed] = swipeTargets.lengths[i];
+        swipeTargets.seedQueries[passed] = swipeTargets.seedQueries[i];
+        swipeTargets.seedTargets[passed] = swipeTargets.seedTargets[i];
+        swipeTargets.targetKeys[passed] = swipeTargets.targetKeys[i];
+        swipeTargets.targetSequences[passed] = swipeTargets.targetSequences[i];
+        swipeTargets.aligns[passed] = swipeTargets.aligns[i];
+        swipeTargets.backtraces[passed] = swipeTargets.backtraces[i];
+        passed++;
+    }
+    count = passed;
+    swipeTargets.backAligns.resize(count);
+    swipeTargets.backBacktraces.resize(count);
+    swipeTargets.extender.extendBanded(count, swipeTargets.queryIds.data(), swipeTargets.targets.data(), swipeTargets.lengths.data(), swipeTargets.seedQueries.data(), swipeTargets.seedTargets.data(), true, xDrop,
+                               bandSide, swipeTargets.backAligns.data(), swipeTargets.backtraceData, swipeTargets.backBacktraces.data());
+    Matcher::result_t result;
+    for (size_t i = 0; i < count; i++) {
+        if (swipeTargets.backAligns[i].score1 > 0 && checkSwipeExtensions(par, swipeTargets, i, result)) {
+            ClusterPair pair = { swipeTargets.repKeys[swipeTargets.queryIds[i]], swipeTargets.targetKeys[i] };
+            pairs.push_back(pair);
+            if (results != NULL) {
+                // as alignReverseTarget
+                if (swipeTargets.repIsReverse[swipeTargets.queryIds[i]]) {
+                    std::swap(result.dbStartPos, result.dbEndPos);
+                }
+                results->push_back(result);
+            }
+        }
+    }
+}
+
 // as Alignment::checkCriteria, no identities when the ungapped score is 0 (positions -1)
 static bool checkUngappedCriteria(const Parameters &par, const BlockAligner::UngappedAln_res &alignment, const char *querySequence, const char *targetSequence,
                                   int queryLength, int targetLength, float &seqId) {
@@ -667,6 +871,101 @@ void alignMembersSwipe(const Parameters &par, Matcher &matcher, bool &matcherIni
         }
         openMembers.resize(openCount);
     }
+}
+
+// the GPU ranges hold 16 bit positions
+static const int MAX_GPU_MEMBER_LENGTH = 65000;
+
+void addGpuMemberRep(const Parameters &par, MemberChecks &memberChecks, const Sequence &query, size_t rep) {
+    size_t offset = memberChecks.gpuRepCodes.size();
+    memberChecks.gpuRepOffsets[rep] = offset;
+    memberChecks.gpuRepLengths[rep] = query.L;
+    memberChecks.gpuRepCodes.insert(memberChecks.gpuRepCodes.end(), query.numSequence, query.numSequence + query.L);
+    // the composition bias of SmithWaterman::ssw_init
+    std::vector<int8_t> &bias = memberChecks.gpuBiasScratch;
+    SwipeAligner::computeQueryBias(memberChecks.scoring.subMat, &query, par.compBiasCorrection, memberChecks.scoring.biasTable, bias);
+    memberChecks.gpuRepBiases.insert(memberChecks.gpuRepBiases.end(), bias.begin(), bias.end());
+}
+
+// target offsets count from the member codes, which follow the rep codes on the GPU
+void addGpuMember(MemberChecks &memberChecks, const Sequence &element, size_t rep, size_t check, size_t member) {
+    memberChecks.gpuReps.push_back(rep);
+    memberChecks.gpuChecks.push_back(check);
+    memberChecks.gpuMembers.push_back(member);
+    int queryLength = memberChecks.gpuRepLengths[rep];
+    if (queryLength > MAX_GPU_MEMBER_LENGTH || element.L > MAX_GPU_MEMBER_LENGTH) {
+        memberChecks.gpuPairIds.push_back(SIZE_MAX);
+        return;
+    }
+    GpuLinAlign::MemberPair pair;
+    pair.queryOffset = memberChecks.gpuRepOffsets[rep];
+    pair.targetOffset = memberChecks.gpuCodes.size();
+    pair.queryLength = queryLength;
+    pair.targetLength = element.L;
+    memberChecks.gpuPairIds.push_back(memberChecks.gpuPairs.size());
+    memberChecks.gpuPairs.push_back(pair);
+    memberChecks.gpuCodes.insert(memberChecks.gpuCodes.end(), element.numSequence, element.numSequence + element.L);
+}
+
+static float spanCoverage(int span, int length) {
+    // SmithWaterman::computeCov
+    return static_cast<float>(static_cast<unsigned int>(span + 1)) / static_cast<float>(length);
+}
+
+// The CPU check (Matcher or SWIPE lanes) accepts one alignment with the best score. If every alignment with that
+// score passes or every one fails, the CPU result is known: 1 pass, 0 fail, -1 undecided.
+static int decideGpuMember(const Parameters &par, EvalueComputation &evaluer, const GpuLinAlign::MemberBounds &b, int queryLength, int targetLength) {
+    if (b.score <= 0 || !(evaluer.computeEvalue(b.score, queryLength) <= par.evalThr)) {
+        return 0;
+    }
+    bool bestCoverage = Util::hasCoverage(par.covThr, par.covMode, spanCoverage(b.querySpanMax, queryLength), spanCoverage(b.targetSpanMax, targetLength));
+    bool worstCoverage = Util::hasCoverage(par.covThr, par.covMode, spanCoverage(b.querySpanMin, queryLength), spanCoverage(b.targetSpanMin, targetLength));
+    float bestSeqId = Util::computeSeqId(par.seqIdMode, b.identitiesMax, queryLength, targetLength, b.lengthMin);
+    float worstSeqId = Util::computeSeqId(par.seqIdMode, b.identitiesMin, queryLength, targetLength, b.lengthMax);
+    if (bestCoverage == false || !(bestSeqId >= par.seqIdThr) || Util::hasAlignmentLength(par.alnLenThr, b.lengthMax) == false) {
+        return 0;
+    }
+    if (worstCoverage && worstSeqId >= par.seqIdThr && Util::hasAlignmentLength(par.alnLenThr, b.lengthMin)) {
+        return 1;
+    }
+    return -1;
+}
+
+void alignGpuMembers(const Parameters &par, MemberChecks &memberChecks) {
+#ifdef HAVE_LINALIGN_GPU
+    memberChecks.gpuBounds.resize(memberChecks.gpuPairs.size());
+    std::vector<unsigned char> &upload = memberChecks.gpuUpload;
+    size_t repBytes = memberChecks.gpuRepCodes.size();
+    upload.assign(memberChecks.gpuRepCodes.begin(), memberChecks.gpuRepCodes.end());
+    upload.insert(upload.end(), memberChecks.gpuCodes.begin(), memberChecks.gpuCodes.end());
+    for (size_t p = 0; p < memberChecks.gpuPairs.size(); p++) {
+        memberChecks.gpuPairs[p].targetOffset += repBytes;
+    }
+    GpuLinAlign::setMemberCodes(memberChecks.gpu, upload.data(), upload.size(), memberChecks.gpuRepBiases.data(), memberChecks.gpuRepBiases.size());
+    GpuLinAlign::memberBounds(memberChecks.gpu, memberChecks.gpuPairs.data(), memberChecks.gpuPairs.size(), memberChecks.gpuBounds.data());
+    EvalueComputation &evaluer = const_cast<EvalueComputation &>(memberChecks.scoring.evaluer);
+    memberChecks.gpuUndecided.clear();
+    for (size_t m = 0; m < memberChecks.gpuReps.size(); m++) {
+        MemberCheck &check = memberChecks.checks[memberChecks.gpuChecks[m]];
+        if (check.isPassing == false) {
+            continue;
+        }
+        size_t p = memberChecks.gpuPairIds[m];
+        int decision = -1;
+        if (p != SIZE_MAX) {
+            const GpuLinAlign::MemberPair &pair = memberChecks.gpuPairs[p];
+            decision = decideGpuMember(par, evaluer, memberChecks.gpuBounds[p], pair.queryLength, pair.targetLength);
+        }
+        if (decision == 0) {
+            check.isPassing = false;
+        } else if (decision < 0) {
+            memberChecks.gpuUndecided.push_back(m);
+        }
+    }
+#else
+    Debug(Debug::ERROR) << "GPU member checks need a build with ENABLE_LINALIGN_GPU or ENABLE_CUDA\n";
+    EXIT(EXIT_FAILURE);
+#endif
 }
 
 bool canCoverMember(const Parameters &par, int queryLength, int memberLength) {

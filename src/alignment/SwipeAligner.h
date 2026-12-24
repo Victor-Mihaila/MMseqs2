@@ -127,6 +127,13 @@ public:
                       const int *seedTargets, bool backward, int xDrop, int bandSide, s_align *aligns, std::string &backtraceData,
                       Backtrace *backtraces);
 
+    const unsigned char *getQueryCodes() const { return queries.data(); }
+    const int8_t *getQueryBiases() const { return biases.data(); }
+    size_t getQueryBytes() const { return queries.size(); }
+    size_t getQueryOffset(size_t queryId) const { return queryOffsets[queryId]; }
+    int getQueryLength(size_t queryId) const { return queryLengths[queryId]; }
+    const int8_t *getScoreRows() const { return scoreRows; }
+
     int getCellScore(size_t queryId, int queryPos, unsigned char targetLetter) const {
         size_t pos = queryOffsets[queryId] + queryPos;
         return scoreRows[queries[pos] * 32 + targetLetter] + biases[pos];

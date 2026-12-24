@@ -58,7 +58,9 @@ int easylin8clust(int argc, const char **argv, const Command &command) {
     cmd.addVariable("REMOVE_TMP", par.removeTmpFiles ? "TRUE" : NULL);
 
     cmd.addVariable("RUNNER", par.nodeRunner.c_str());
-    cmd.addVariable("CREATEDB_PAR", par.createParameterString(par.createdb, true).c_str());
+    // --gpu selects the GPU stages of align2clust, not the padded createdb layout
+    std::vector<MMseqsParameter*> createdbParams = par.removeParameter(par.createdb, par.PARAM_GPU);
+    cmd.addVariable("CREATEDB_PAR", par.createParameterString(createdbParams, true).c_str());
     cmd.addVariable("CLUSTER_PAR", par.createParameterString(par.lin8clustworkflow, true).c_str());
     cmd.addVariable("CREATETSV_PAR", par.createParameterString(par.createtsv).c_str());
     cmd.addVariable("RESULT2FLAT_PAR", par.createParameterString(par.result2flat).c_str());
